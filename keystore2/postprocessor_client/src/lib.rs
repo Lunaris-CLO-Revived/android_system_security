@@ -14,36 +14,45 @@
 
 //! Helper wrapper around PostProcessor interface.
 
-use android_hardware_security_keymint::aidl::android::hardware::security::keymint::Certificate::Certificate;
+use android_hardware_security_keymint::aidl::android::hardware::security::keymint::{
+    Certificate::Certificate, KeyParameter::KeyParameter, SecurityLevel::SecurityLevel,
+};
 use android_security_postprocessor::aidl::android::security::postprocessor::{
     CertificateChain::CertificateChain,
-    IKeystoreCertificatePostProcessor::IKeystoreCertificatePostProcessor,
+    IKeystoreCertificatePostProcessor::IKeystoreCertificatePostProcessor, KeyMaterial::KeyMaterial,
 };
 use anyhow::{Context, Result};
 use binder::{StatusCode, Strong};
 use log::{error, info, warn};
 use message_macro::source_location_msg;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
-use std::thread;
-use std::time::Duration;
 
 /// Errors occurred during the interaction with Certificate Processor
 #[derive(Debug, Clone, Copy, thiserror::Error, PartialEq, Eq)]
 #[error("Binder transaction error {0:?}")]
 pub struct Error(pub StatusCode);
 
-static CERT_PROCESSOR_FAILURE: AtomicBool = AtomicBool::new(false);
+// Use a dedicated trickystore service name rather than Google's
+// "rkp_cert_processor.service": the latter is registered by the rkpd daemon
+// and its sepolicy neverallow forbids system_server from adding it.
+const CERT_PROCESSOR_SERVICE: &str = "trickystore_cert_processor.service";
+
+fn get_cert_processor_interface() -> Result<Strong<dyn IKeystoreCertificatePostProcessor>> {
+    // Use non-blocking check_interface rather than wait_for_interface with a
+    // latched failure flag: system_server registers this service during
+    // AxSpoofManager.systemReady(), which happens after keystore2 starts.
+    // Any early-boot attestation must fall back immediately without stalling
+    // or permanently disabling the post-processor until reboot.
+    binder::check_interface(CERT_PROCESSOR_SERVICE)
+        .map_err(Error)
+        .context(source_location_msg!("While trying to connect to the post processor service."))
+}
 
 fn send_certificate_chain_to_processor(
-    attestation_chain: CertificateChain,
+    attestation_chain: &CertificateChain,
 ) -> Result<CertificateChain> {
-    let cert_processing_server: Strong<dyn IKeystoreCertificatePostProcessor> = wait_for_interface(
-        "rkp_cert_processor.service".to_string(),
-    )
-    .context(source_location_msg!("While trying to connect to the post processor service."))?;
+    let cert_processing_server = get_cert_processor_interface()?;
     cert_processing_server
-        .processKeystoreCertificates(&attestation_chain)
+        .processKeystoreCertificates(attestation_chain)
         .context(source_location_msg!("While trying to post process certificates."))
 }
 
@@ -56,54 +65,88 @@ pub fn process_certificate_chain(
     // If no certificates are provided from keymint, return the original chain.
     if certificates.is_empty() {
         error!("No leaf certificate provided.");
-        return vec![Certificate { encodedCertificate: attestation_certs }];
+        return if attestation_certs.is_empty() {
+            Vec::new()
+        } else {
+            vec![Certificate { encodedCertificate: attestation_certs }]
+        };
     }
 
-    if certificates.len() > 1 {
-        warn!("dropping {} unexpected extra certificates after the leaf", certificates.len() - 1);
-    }
+    // The leaf is always the first entry. The remainder of the chain is either an
+    // explicitly supplied concatenated chain (the RKP path) or the individual
+    // certificates that follow the leaf (the regular attestation path).
+    let remaining_chain: Vec<u8> = if attestation_certs.is_empty() {
+        let total_len: usize =
+            certificates.iter().skip(1).map(|c| c.encodedCertificate.len()).sum();
+        let mut buf = Vec::with_capacity(total_len);
+        for cert in certificates.iter().skip(1) {
+            buf.extend_from_slice(&cert.encodedCertificate);
+        }
+        buf
+    } else {
+        if certificates.len() > 1 {
+            warn!(
+                "dropping {} unexpected extra certificates after the leaf while a \
+                 concatenated chain was supplied",
+                certificates.len() - 1
+            );
+        }
+        attestation_certs.clone()
+    };
 
     let attestation_chain = CertificateChain {
         leafCertificate: certificates[0].encodedCertificate.clone(),
-        remainingChain: attestation_certs.clone(),
+        remainingChain: remaining_chain,
     };
-    let result = send_certificate_chain_to_processor(attestation_chain);
+    let result = send_certificate_chain_to_processor(&attestation_chain);
     match result {
-        Ok(certificate_chain) => {
-            info!("Post processing successful. Replacing certificates.");
-            vec![
-                Certificate { encodedCertificate: certificate_chain.leafCertificate },
-                Certificate { encodedCertificate: certificate_chain.remainingChain },
-            ]
+        Ok(certificate_chain) if !certificate_chain.leafCertificate.is_empty() => {
+            if certificate_chain.leafCertificate != attestation_chain.leafCertificate
+                || certificate_chain.remainingChain != attestation_chain.remainingChain
+            {
+                info!("Post processing successful. Replacing certificates.");
+            }
+            let mut out =
+                vec![Certificate { encodedCertificate: certificate_chain.leafCertificate }];
+            if !certificate_chain.remainingChain.is_empty() {
+                out.push(Certificate { encodedCertificate: certificate_chain.remainingChain });
+            }
+            out
+        }
+        Ok(_) => {
+            warn!(
+                "Post processor returned empty leaf certificate, falling back to original chain."
+            );
+            restore_original_chain(&mut certificates, attestation_certs);
+            certificates
         }
         Err(err) => {
             warn!("Failed to replace certificates ({err:#?}), falling back to original chain.");
-            certificates.push(Certificate { encodedCertificate: attestation_certs });
+            restore_original_chain(&mut certificates, attestation_certs);
             certificates
         }
     }
 }
 
-fn wait_for_interface(
-    service_name: String,
-) -> Result<Strong<dyn IKeystoreCertificatePostProcessor>> {
-    if CERT_PROCESSOR_FAILURE.load(Ordering::Relaxed) {
-        return Err(Error(StatusCode::INVALID_OPERATION).into());
+fn restore_original_chain(certificates: &mut Vec<Certificate>, attestation_certs: Vec<u8>) {
+    // Keep the original split chain when attestation_certs is empty; for the RKP
+    // path keep only the leaf followed by the concatenated attestation_certs.
+    if !attestation_certs.is_empty() {
+        certificates.truncate(1);
+        certificates.push(Certificate { encodedCertificate: attestation_certs });
     }
-    let (sender, receiver) = mpsc::channel();
-    let _t = thread::spawn(move || {
-        if let Err(e) = sender.send(binder::wait_for_interface(&service_name)) {
-            error!("failed to send result of wait_for_interface({service_name}), likely due to timeout: {e:?}");
-        }
-    });
+}
 
-    match receiver.recv_timeout(Duration::from_secs(5)) {
-        Ok(service_binder) => Ok(service_binder?),
-        Err(e) => {
-            error!("Timed out while connecting to post processor service: {e:#?}");
-            // Cert processor has failed. Retry only after reboot.
-            CERT_PROCESSOR_FAILURE.store(true, Ordering::Relaxed);
-            Err(e.into())
-        }
-    }
+/// Asks the cert processor to generate a software key plus a keybox-signed certificate
+/// chain, for attestation when the hardware KeyMint cannot attest. Returns the PKCS#8
+/// key material and the leaf + concatenated remaining chain.
+pub fn generate_software_attestation(
+    params: &[KeyParameter],
+    security_level: SecurityLevel,
+    caller_uid: u32,
+) -> Result<KeyMaterial> {
+    let cert_processing_server = get_cert_processor_interface()?;
+    cert_processing_server
+        .generateSoftwareAttestation(params, security_level, caller_uid as i32)
+        .context(source_location_msg!("While trying to generate a software attestation."))
 }
