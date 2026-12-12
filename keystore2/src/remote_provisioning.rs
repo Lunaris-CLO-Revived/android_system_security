@@ -107,6 +107,16 @@ impl RemProvState {
             } else {
                 Ok(None)
             }
+        } else if self.security_level != SecurityLevel::STRONGBOX
+            && !crate::security_level::is_internal_tee_probe_alias(key.alias.as_deref())
+            && !self.is_rkp_only()
+            && rustutils::android::system_properties::read_bool(
+                "remote_provisioning.use_cert_processor",
+                true,
+            )
+            .unwrap_or(true)
+        {
+            Ok(None)
         } else {
             match get_rkpd_attestation_key(&self.security_level, caller_uid) {
                 Err(e) => {

@@ -22,9 +22,11 @@ use android_security_postprocessor::aidl::android::security::postprocessor::{
     IKeystoreCertificatePostProcessor::IKeystoreCertificatePostProcessor, KeyMaterial::KeyMaterial,
 };
 use anyhow::{Context, Result};
-use binder::{StatusCode, Strong};
+use binder::binder_impl::IBinderInternal;
+use binder::{ExceptionCode, StatusCode, Strong};
 use log::{error, info, warn};
 use message_macro::source_location_msg;
+use std::sync::Mutex;
 
 /// Errors occurred during the interaction with Certificate Processor
 #[derive(Debug, Clone, Copy, thiserror::Error, PartialEq, Eq)]
@@ -36,23 +38,67 @@ pub struct Error(pub StatusCode);
 // and its sepolicy neverallow forbids system_server from adding it.
 const CERT_PROCESSOR_SERVICE: &str = "trickystore_cert_processor.service";
 
+static CERT_PROCESSOR: Mutex<Option<Strong<dyn IKeystoreCertificatePostProcessor>>> =
+    Mutex::new(None);
+
 fn get_cert_processor_interface() -> Result<Strong<dyn IKeystoreCertificatePostProcessor>> {
+    {
+        let mut cached = CERT_PROCESSOR.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(proxy) = cached.as_ref() {
+            if proxy.as_binder().is_binder_alive() {
+                return Ok(proxy.clone());
+            }
+            *cached = None;
+        }
+    }
+
     // Use non-blocking check_interface rather than wait_for_interface with a
     // latched failure flag: system_server registers this service during
     // AxSpoofManager.systemReady(), which happens after keystore2 starts.
     // Any early-boot attestation must fall back immediately without stalling
     // or permanently disabling the post-processor until reboot.
-    binder::check_interface(CERT_PROCESSOR_SERVICE)
-        .map_err(Error)
-        .context(source_location_msg!("While trying to connect to the post processor service."))
+    let proxy: Strong<dyn IKeystoreCertificatePostProcessor> =
+        binder::check_interface(CERT_PROCESSOR_SERVICE).map_err(Error).context(
+            source_location_msg!("While trying to connect to the post processor service."),
+        )?;
+
+    let mut cached = CERT_PROCESSOR.lock().unwrap_or_else(|e| e.into_inner());
+    *cached = Some(proxy.clone());
+    Ok(proxy)
+}
+
+fn clear_cached_cert_processor(stale: &Strong<dyn IKeystoreCertificatePostProcessor>) {
+    let mut cached = CERT_PROCESSOR.lock().unwrap_or_else(|e| e.into_inner());
+    if cached.as_ref().is_some_and(|proxy| proxy.as_binder() == stale.as_binder()) {
+        *cached = None;
+    }
+}
+
+fn is_dead_object(status: &binder::Status) -> bool {
+    status.exception_code() == ExceptionCode::TRANSACTION_FAILED
+        && status.transaction_error() == StatusCode::DEAD_OBJECT
+}
+
+fn with_cert_processor<T, F>(call: F) -> Result<T>
+where
+    F: Fn(&dyn IKeystoreCertificatePostProcessor) -> binder::Result<T>,
+{
+    let proxy = get_cert_processor_interface()?;
+    match call(&*proxy) {
+        Ok(res) => Ok(res),
+        Err(status) if is_dead_object(&status) => {
+            clear_cached_cert_processor(&proxy);
+            let refreshed = get_cert_processor_interface()?;
+            Ok(call(&*refreshed)?)
+        }
+        Err(status) => Err(status.into()),
+    }
 }
 
 fn send_certificate_chain_to_processor(
     attestation_chain: &CertificateChain,
 ) -> Result<CertificateChain> {
-    let cert_processing_server = get_cert_processor_interface()?;
-    cert_processing_server
-        .processKeystoreCertificates(attestation_chain)
+    with_cert_processor(|server| server.processKeystoreCertificates(attestation_chain))
         .context(source_location_msg!("While trying to post process certificates."))
 }
 
@@ -145,8 +191,8 @@ pub fn generate_software_attestation(
     security_level: SecurityLevel,
     caller_uid: u32,
 ) -> Result<KeyMaterial> {
-    let cert_processing_server = get_cert_processor_interface()?;
-    cert_processing_server
-        .generateSoftwareAttestation(params, security_level, caller_uid as i32)
-        .context(source_location_msg!("While trying to generate a software attestation."))
+    with_cert_processor(|server| {
+        server.generateSoftwareAttestation(params, security_level, caller_uid as i32)
+    })
+    .context(source_location_msg!("While trying to generate a software attestation."))
 }

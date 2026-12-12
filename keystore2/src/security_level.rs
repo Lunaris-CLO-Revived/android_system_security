@@ -138,7 +138,7 @@ fn is_attestation_unavailable(e: &anyhow::Error) -> bool {
 /// re-runs the same boot-hash probe, recursing (and deadlocking) across the keystore2 ->
 /// system_server binder boundary during boot. Skip post-processing and fallback for these
 /// probe aliases.
-fn is_internal_tee_probe_alias(alias: Option<&str>) -> bool {
+pub(crate) fn is_internal_tee_probe_alias(alias: Option<&str>) -> bool {
     matches!(
         alias,
         Some(a) if a.starts_with("trickystore_attestation_key")
