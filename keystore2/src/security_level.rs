@@ -54,9 +54,10 @@ use crate::{globals::get_keymint_device, id_rotation::IdRotationState};
 use android_hardware_security_keymint::aidl::android::hardware::security::keymint::{
     Algorithm::Algorithm, AttestationKey::AttestationKey, Certificate::Certificate,
     HardwareAuthenticatorType::HardwareAuthenticatorType, IKeyMintDevice::IKeyMintDevice,
-    KeyCreationResult::KeyCreationResult, KeyFormat::KeyFormat,
-    KeyMintHardwareInfo::KeyMintHardwareInfo, KeyOrigin::KeyOrigin, KeyParameter::KeyParameter,
-    KeyParameterValue::KeyParameterValue, SecurityLevel::SecurityLevel, Tag::Tag,
+    KeyCharacteristics::KeyCharacteristics, KeyCreationResult::KeyCreationResult,
+    KeyFormat::KeyFormat, KeyMintHardwareInfo::KeyMintHardwareInfo, KeyOrigin::KeyOrigin,
+    KeyParameter::KeyParameter, KeyParameterValue::KeyParameterValue, SecurityLevel::SecurityLevel,
+    Tag::Tag,
 };
 use android_hardware_security_keymint::binder::{BinderFeatures, Strong, ThreadState};
 use android_security_metrics::aidl::android::security::metrics::OperationType::OperationType;
@@ -396,8 +397,30 @@ impl KeystoreSecurityLevel {
             .unwrap_key_if_required(&blob_metadata, km_blob)
             .context(ks_err!("Failed to handle super encryption."))?;
 
-        let (begin_result, upgraded_blob) = self
-            .upgrade_keyblob_if_required_with(
+        let (begin_result, upgraded_blob) = if crate::sw_op::is_software_key_blob(&km_blob) {
+            if let Some(kid) = key_id_guard.filter(|_| km_blob.force_reencrypt()) {
+                Self::store_upgraded_keyblob(
+                    kid,
+                    blob_metadata.km_uuid().copied(),
+                    &km_blob,
+                    &km_blob,
+                )
+                .context(ks_err!("store_upgraded_keyblob failed in forced reencrypt"))?;
+            }
+            let authorizations = key_properties.as_ref().map_or(&[][..], |(_, props)| props);
+            (
+                crate::sw_op::begin_software_operation(
+                    purpose,
+                    &km_blob,
+                    operation_parameters,
+                    authorizations,
+                )
+                .map_err(Error::Km)
+                .context(ks_err!("Failed to begin software operation."))?,
+                None,
+            )
+        } else {
+            self.upgrade_keyblob_if_required_with(
                 key_id_guard,
                 &km_blob,
                 blob_metadata.km_uuid().copied(),
@@ -434,7 +457,8 @@ impl KeystoreSecurityLevel {
                     }
                 },
             )
-            .context(ks_err!("Failed to begin operation."))?;
+            .context(ks_err!("Failed to begin operation."))?
+        };
 
         let operation_challenge =
             auth_info.finalize_create_authorization(Challenge(begin_result.challenge));
@@ -777,38 +801,31 @@ impl KeystoreSecurityLevel {
                 .context(ks_err!("Post processor returned empty software attestation material."));
         }
 
-        // Strip the certificate-only attestation tags before importKey, but keep
-        // NOT_BEFORE/NOT_AFTER: KeyMint importKey rejects the import without them.
-        let import_params: Vec<KeyParameter> = params
-            .iter()
-            .filter(|p| {
-                !is_attestation_tag(p.tag)
-                    || p.tag == Tag::CERTIFICATE_NOT_BEFORE
-                    || p.tag == Tag::CERTIFICATE_NOT_AFTER
-            })
-            .cloned()
-            .collect();
+        let mut authorizations: Vec<KeyParameter> =
+            params.iter().filter(|p| !is_attestation_tag(p.tag)).cloned().collect();
+        if !authorizations.iter().any(|kp| kp.tag == Tag::ORIGIN) {
+            authorizations.push(KeyParameter {
+                tag: Tag::ORIGIN,
+                value: KeyParameterValue::Origin(KeyOrigin::GENERATED),
+            });
+        }
 
-        // Attestation keys are always RSA or EC, so PKCS#8 is the correct import
-        // format for the software-generated private key material.
-        let format = KeyFormat::PKCS8;
-
-        let import_result = map_km_error({
-            let _wp =
-                self.watch("KeystoreSecurityLevel::generate_key (software): calling importKey.");
-            self.keymint.importKey(&import_params, format, material.keyData.as_slice(), None)
-        });
+        let key_blob = crate::sw_op::encode_software_key_blob(&material.keyData);
         material.keyData.fill(0);
-        let mut creation_result =
-            import_result.context(ks_err!("Trying to import the software attested key."))?;
 
         let mut cert_chain = vec![Certificate { encodedCertificate: material.certificate }];
         if !material.certificateChain.is_empty() {
             cert_chain.push(Certificate { encodedCertificate: material.certificateChain });
         }
-        creation_result.certificateChain = cert_chain;
 
-        Ok(creation_result)
+        Ok(KeyCreationResult {
+            keyBlob: key_blob,
+            keyCharacteristics: vec![KeyCharacteristics {
+                securityLevel: self.security_level,
+                authorizations,
+            }],
+            certificateChain: cert_chain,
+        })
     }
 
     fn generate_key(
@@ -1339,6 +1356,10 @@ impl KeystoreSecurityLevel {
 
         check_key_permission(KeyPerm::Delete, key, &None)
             .context(ks_err!("delete_key: Checking delete permissions"))?;
+
+        if crate::sw_op::is_software_key_blob(key_blob) {
+            return Ok(());
+        }
 
         let km_dev = &self.keymint;
         {

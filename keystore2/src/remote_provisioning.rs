@@ -90,6 +90,17 @@ impl RemProvState {
         })
     }
 
+    fn use_cert_processor_for_key(&self, key: &KeyDescriptor) -> bool {
+        self.security_level != SecurityLevel::STRONGBOX
+            && !crate::security_level::is_internal_tee_probe_alias(key.alias.as_deref())
+            && !self.is_rkp_only()
+            && rustutils::android::system_properties::read_bool(
+                "remote_provisioning.use_cert_processor",
+                true,
+            )
+            .unwrap_or(true)
+    }
+
     /// Fetches attestation key and corresponding certificates from RKPD.
     pub fn get_rkpd_attestation_key_and_certs(
         &self,
@@ -107,15 +118,7 @@ impl RemProvState {
             } else {
                 Ok(None)
             }
-        } else if self.security_level != SecurityLevel::STRONGBOX
-            && !crate::security_level::is_internal_tee_probe_alias(key.alias.as_deref())
-            && !self.is_rkp_only()
-            && rustutils::android::system_properties::read_bool(
-                "remote_provisioning.use_cert_processor",
-                true,
-            )
-            .unwrap_or(true)
-        {
+        } else if self.use_cert_processor_for_key(key) {
             Ok(None)
         } else {
             match get_rkpd_attestation_key(&self.security_level, caller_uid) {

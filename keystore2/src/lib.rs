@@ -49,6 +49,7 @@ mod gc;
 mod km_compat;
 mod super_key;
 mod sw_keyblob;
+mod sw_op;
 mod watchdog_helper;
 
 use message_macro::source_location_msg as ks_err;
