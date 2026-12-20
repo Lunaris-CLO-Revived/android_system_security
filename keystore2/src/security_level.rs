@@ -117,6 +117,21 @@ fn is_attestation_tag(tag: Tag) -> bool {
         || tag == Tag::CERTIFICATE_NOT_AFTER
 }
 
+/// Characteristics policed by Keystore rather than the secure backend. KeyMint returns these
+/// under `SecurityLevel::KEYSTORE`, so software-generated keys must report them there too.
+/// `USAGE_COUNT_LIMIT` is included because the software path has no secure storage to enforce it.
+fn is_keystore_enforced_tag(tag: Tag) -> bool {
+    tag == Tag::ACTIVE_DATETIME
+        || tag == Tag::ORIGINATION_EXPIRE_DATETIME
+        || tag == Tag::USAGE_EXPIRE_DATETIME
+        || tag == Tag::USAGE_COUNT_LIMIT
+        || tag == Tag::USER_ID
+        || tag == Tag::ALLOW_WHILE_ON_BODY
+        || tag == Tag::CREATION_DATETIME
+        || tag == Tag::MAX_BOOT_LEVEL
+        || tag == Tag::UNLOCKED_DEVICE_REQUIRED
+}
+
 /// True when KeyMint rejected generation because hardware attestation is not
 /// available (-10003, the provisioning errors, or a secure-world comms failure),
 /// so a software fallback is appropriate.
@@ -801,12 +816,25 @@ impl KeystoreSecurityLevel {
                 .context(ks_err!("Post processor returned empty software attestation material."));
         }
 
-        let mut authorizations: Vec<KeyParameter> =
-            params.iter().filter(|p| !is_attestation_tag(p.tag)).cloned().collect();
+        let (keystore_authorizations, mut authorizations): (Vec<KeyParameter>, Vec<KeyParameter>) =
+            params
+                .iter()
+                .filter(|p| !is_attestation_tag(p.tag))
+                .cloned()
+                .partition(|p| is_keystore_enforced_tag(p.tag));
         if !authorizations.iter().any(|kp| kp.tag == Tag::ORIGIN) {
             authorizations.push(KeyParameter {
                 tag: Tag::ORIGIN,
                 value: KeyParameterValue::Origin(KeyOrigin::GENERATED),
+            });
+        }
+
+        let mut key_characteristics =
+            vec![KeyCharacteristics { securityLevel: self.security_level, authorizations }];
+        if !keystore_authorizations.is_empty() {
+            key_characteristics.push(KeyCharacteristics {
+                securityLevel: SecurityLevel::KEYSTORE,
+                authorizations: keystore_authorizations,
             });
         }
 
@@ -820,10 +848,7 @@ impl KeystoreSecurityLevel {
 
         Ok(KeyCreationResult {
             keyBlob: key_blob,
-            keyCharacteristics: vec![KeyCharacteristics {
-                securityLevel: self.security_level,
-                authorizations,
-            }],
+            keyCharacteristics: key_characteristics,
             certificateChain: cert_chain,
         })
     }
