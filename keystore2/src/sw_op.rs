@@ -18,6 +18,7 @@ use openssl::hash::MessageDigest;
 use openssl::pkey::{Id, PKey, Private};
 use openssl::rsa::Padding;
 use openssl::sign::{RsaPssSaltlen, Signer, Verifier};
+use rand::random;
 
 const SW_KEY_MARKER: &[u8] = b"TSSWKEY1";
 const MAX_SW_OP_BYTES: usize = 1024 * 1024;
@@ -501,5 +502,6 @@ pub(crate) fn begin_software_operation(
         }),
     };
     let binder = BnKeyMintOperation::new_binder(op, BinderFeatures::default());
-    Ok(BeginResult { challenge: 0, params: Vec::new(), operation: Some(binder) })
+    // Per-operation auth tokens are matched by challenge, so it must be unpredictable.
+    Ok(BeginResult { challenge: random(), params: Vec::new(), operation: Some(binder) })
 }

@@ -90,9 +90,9 @@ impl RemProvState {
         })
     }
 
-    fn use_cert_processor_for_key(&self, key: &KeyDescriptor) -> bool {
+    fn use_cert_processor_for_key(&self, key: &KeyDescriptor, caller_uid: AppUid) -> bool {
         self.security_level != SecurityLevel::STRONGBOX
-            && !crate::security_level::is_internal_tee_probe_alias(key.alias.as_deref())
+            && !crate::security_level::is_system_tee_probe(caller_uid, key.alias.as_deref())
             && !self.is_rkp_only()
             && rustutils::android::system_properties::read_bool(
                 "remote_provisioning.use_cert_processor",
@@ -108,7 +108,10 @@ impl RemProvState {
         caller_uid: AppUid,
         params: &[KeyParameter],
     ) -> Result<Option<(AttestationKey, Vec<u8>)>> {
-        if !self.is_asymmetric_key(params) || key.domain != Domain::APP {
+        if !self.is_asymmetric_key(params)
+            || key.domain != Domain::APP
+            || self.use_cert_processor_for_key(key, caller_uid)
+        {
             Ok(None)
         } else if !self.is_rkp_enabled() {
             if self.is_rkp_only() {
@@ -118,8 +121,6 @@ impl RemProvState {
             } else {
                 Ok(None)
             }
-        } else if self.use_cert_processor_for_key(key) {
-            Ok(None)
         } else {
             match get_rkpd_attestation_key(&self.security_level, caller_uid) {
                 Err(e) => {
